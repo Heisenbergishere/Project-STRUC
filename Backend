@@ -1,0 +1,330 @@
+<?php
+
+error_reporting(E_ALL);
+ini_set('display_errors', 0);
+ini_set('log_errors', 1);
+ob_start();
+header('Content-Type: application/json');
+
+define('DB_HOST', 'localhost');
+define('DB_USER', 'root');
+define('DB_PASS', '');
+define('DB_NAME', 'struc_db');
+define('UPLOAD_DIR', __DIR__ . '/uploads/');
+define('SESSION_EXPIRY_SECONDS', 3600);
+
+function getDB(): mysqli {
+    static $db = null;
+    if ($db === null) {
+        mysqli_report(MYSQLI_REPORT_OFF);
+        $db = new mysqli("127.0.0.1", "root", "", "struc_db", 3307);
+
+        if ($db->connect_error) {
+            jsonError('Database connection failed: ' . $db->connect_error);
+        }
+
+        $db->set_charset('utf8mb4');
+    }
+    return $db;
+}
+
+function createTables(): void {
+    $db = getDB();
+    $db->multi_query("
+        CREATE TABLE IF NOT EXISTS users (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            name VARCHAR(100),
+            email VARCHAR(150) UNIQUE,
+            password VARCHAR(255)
+        ) ENGINE=InnoDB;
+
+        CREATE TABLE IF NOT EXISTS classes (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            class_code VARCHAR(20) UNIQUE,
+            class_name VARCHAR(100),
+            created_by INT,
+            FOREIGN KEY (created_by) REFERENCES users(id)
+        ) ENGINE=InnoDB;
+
+        CREATE TABLE IF NOT EXISTS class_members (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            class_id INT,
+            user_id INT,
+            UNIQUE KEY uq_member (class_id, user_id)
+        ) ENGINE=InnoDB;
+
+        CREATE TABLE IF NOT EXISTS class_resources (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            class_id INT,
+            uploaded_by INT,
+            file_name VARCHAR(255),
+            file_path VARCHAR(500),
+            file_size BIGINT,
+            category VARCHAR(20),
+            uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB;
+
+        CREATE TABLE IF NOT EXISTS cloud_sessions (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            session_code VARCHAR(10) UNIQUE,
+            file_name VARCHAR(255),
+            file_path VARCHAR(500),
+            file_size BIGINT,
+            expires_at DATETIME
+        ) ENGINE=InnoDB;
+    ");
+
+    while ($db->next_result()) {;}
+
+    // Add uploaded_at to existing tables that may not have it (silently ignore if already exists)
+    @$db->query("ALTER TABLE class_resources ADD COLUMN uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP");
+}
+
+function jsonOut($data) {
+    ob_end_clean();
+    echo json_encode($data);
+    exit;
+}
+
+function jsonError($msg) {
+    jsonOut(["success"=>false, "error"=>$msg]);
+}
+
+function jsonOk($data=[]) {
+    jsonOut(array_merge(["success"=>true], $data));
+}
+
+function requireParam($arr,$key) {
+    if (empty($arr[$key])) jsonError("Missing $key");
+    return $arr[$key];
+}
+
+createTables();
+
+$action = $_GET['action'] ?? '';
+$method = $_SERVER['REQUEST_METHOD'];
+
+
+
+if ($action==='register' && $method==='POST') {
+    $name=requireParam($_POST,'name');
+    $email=requireParam($_POST,'email');
+    $pass=requireParam($_POST,'password');
+
+    $db=getDB();
+    $hash=password_hash($pass,PASSWORD_BCRYPT);
+
+    $stmt=$db->prepare("INSERT INTO users(name,email,password) VALUES(?,?,?)");
+    $stmt->bind_param('sss',$name,$email,$hash);
+
+    if(!$stmt->execute()) jsonError("Registration failed");
+
+    jsonOk(["user_id"=>$db->insert_id,"name"=>$name]);
+}
+
+if ($action==='login' && $method==='POST') {
+    $email=requireParam($_POST,'email');
+    $pass=requireParam($_POST,'password');
+
+    $db=getDB();
+    $stmt=$db->prepare("SELECT * FROM users WHERE email=?");
+    $stmt->bind_param('s',$email);
+    $stmt->execute();
+
+    $row=$stmt->get_result()->fetch_assoc();
+
+    if(!$row || !password_verify($pass,$row['password']))
+        jsonError("Invalid credentials");
+
+    jsonOk(["user_id"=>$row['id'],"name"=>$row['name']]);
+}
+
+if ($action==='stats') {
+    $db=getDB();
+
+    $users=$db->query("SELECT COUNT(*) FROM users")->fetch_row()[0];
+    $classes=$db->query("SELECT COUNT(*) FROM classes")->fetch_row()[0];
+    $resources=$db->query("SELECT COUNT(*) FROM class_resources")->fetch_row()[0];
+    $sessions=$db->query("SELECT COUNT(*) FROM cloud_sessions")->fetch_row()[0];
+
+    jsonOk([
+        "users"=>$users,
+        "classes"=>$classes,
+        "resources"=>$resources,
+        "active_sessions"=>$sessions
+    ]);
+}
+
+if ($action==='create_class') {
+    $name=requireParam($_POST,'class_name');
+    $uid=requireParam($_POST,'user_id');
+
+    $code=strtoupper(substr(md5(rand()),0,6));
+
+    $db=getDB();
+    $stmt=$db->prepare("INSERT INTO classes(class_code,class_name,created_by) VALUES(?,?,?)");
+    $stmt->bind_param('ssi',$code,$name,$uid);
+    $stmt->execute();
+
+    jsonOk(["class_code"=>$code]);
+}
+
+if ($action==='my_classes') {
+    $uid=requireParam($_GET,'user_id');
+
+    $db=getDB();
+    $stmt=$db->prepare("
+        SELECT c.*, COUNT(cm2.user_id) AS members
+        FROM classes c
+        LEFT JOIN class_members cm2 ON cm2.class_id = c.id
+        WHERE c.created_by = ?
+           OR EXISTS (SELECT 1 FROM class_members cm WHERE cm.class_id = c.id AND cm.user_id = ?)
+        GROUP BY c.id
+    ");
+    $stmt->bind_param('ii',$uid,$uid);
+    $stmt->execute();
+
+    jsonOk(["classes"=>$stmt->get_result()->fetch_all(MYSQLI_ASSOC)]);
+}
+
+if ($action==='join_class') {
+    $code=requireParam($_POST,'class_code');
+    $uid=requireParam($_POST,'user_id');
+
+    $db=getDB();
+    $stmt=$db->prepare("SELECT id, class_name FROM classes WHERE class_code=?");
+    $stmt->bind_param('s',$code);
+    $stmt->execute();
+    $row=$stmt->get_result()->fetch_assoc();
+
+    if(!$row) jsonError("Invalid class code");
+
+    $stmt2=$db->prepare("INSERT IGNORE INTO class_members(class_id,user_id) VALUES(?,?)");
+    $stmt2->bind_param('ii',$row['id'],$uid);
+    $stmt2->execute();
+
+    jsonOk(["class_name"=>$row['class_name']]);
+}
+
+
+if ($action==='cloud_upload') {
+    if(empty($_FILES['file'])) jsonError("No file");
+
+    $f=$_FILES['file'];
+    $name=$f['name'];
+
+    if(!is_dir(UPLOAD_DIR)) mkdir(UPLOAD_DIR);
+
+    $path=UPLOAD_DIR.uniqid()."_".$name;
+    move_uploaded_file($f['tmp_name'],$path);
+
+    $code=strtoupper(substr(md5(rand()),0,8));
+    $exp=date('Y-m-d H:i:s',time()+3600);
+
+    $db=getDB();
+    $stmt=$db->prepare("INSERT INTO cloud_sessions(session_code,file_name,file_path,file_size,expires_at) VALUES(?,?,?,?,?)");
+    $stmt->bind_param('sssds',$code,$name,$path,$f['size'],$exp);
+    $stmt->execute();
+
+    jsonOk([
+        "session_code"=>$code,
+        "file_name"=>$name,
+        "expires_at"=>$exp
+    ]);
+}
+
+if ($action==='cloud_info') {
+    $code=requireParam($_GET,'code');
+
+    $db=getDB();
+    $stmt=$db->prepare("SELECT * FROM cloud_sessions WHERE session_code=?");
+    $stmt->bind_param('s',$code);
+    $stmt->execute();
+
+    $row=$stmt->get_result()->fetch_assoc();
+
+    if(!$row) jsonError("Not found");
+
+    jsonOk($row);
+}
+
+if ($action==='cloud_download') {
+    $code=requireParam($_GET,'code');
+
+    $db=getDB();
+    $stmt=$db->prepare("SELECT * FROM cloud_sessions WHERE session_code=?");
+    $stmt->bind_param('s',$code);
+    $stmt->execute();
+
+    $row=$stmt->get_result()->fetch_assoc();
+
+    if(!$row || !file_exists($row['file_path'])) exit;
+
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="'.$row['file_name'].'"');
+    readfile($row['file_path']);
+    exit;
+}
+
+
+if ($action==='upload_resource') {
+    if(empty($_FILES['file'])) jsonError("No file selected");
+
+    $class_id = requireParam($_POST,'class_id');
+    $uid      = requireParam($_POST,'user_id');
+    $category = $_POST['category'] ?? 'other';
+
+    $f    = $_FILES['file'];
+    $name = basename($f['name']);
+
+    if(!is_dir(UPLOAD_DIR)) mkdir(UPLOAD_DIR, 0755, true);
+
+    $path = UPLOAD_DIR . uniqid() . '_' . $name;
+    if(!move_uploaded_file($f['tmp_name'], $path)) jsonError("File upload failed");
+
+    $db   = getDB();
+    $stmt = $db->prepare("INSERT INTO class_resources(class_id,uploaded_by,file_name,file_path,file_size,category) VALUES(?,?,?,?,?,?)");
+    $stmt->bind_param('iissds', $class_id, $uid, $name, $path, $f['size'], $category);
+    if(!$stmt->execute()) jsonError("Could not save resource");
+
+    jsonOk(["resource_id"=>$db->insert_id]);
+}
+
+if ($action==='class_resources') {
+    $class_id = requireParam($_GET,'class_id');
+
+    $db   = getDB();
+    $stmt = $db->prepare("
+        SELECT cr.id, cr.file_name, cr.file_size, cr.category, cr.uploaded_at,
+               COALESCE(u.name, 'Unknown') AS uploader
+        FROM class_resources cr
+        LEFT JOIN users u ON u.id = cr.uploaded_by
+        WHERE cr.class_id = ?
+        ORDER BY cr.id DESC
+    ");
+    $stmt->bind_param('i', $class_id);
+    $stmt->execute();
+
+    jsonOk(["resources"=>$stmt->get_result()->fetch_all(MYSQLI_ASSOC)]);
+}
+
+if ($action==='download_resource') {
+    $rid  = requireParam($_GET,'resource_id');
+
+    $db   = getDB();
+    $stmt = $db->prepare("SELECT * FROM class_resources WHERE id=?");
+    $stmt->bind_param('i', $rid);
+    $stmt->execute();
+    $row  = $stmt->get_result()->fetch_assoc();
+
+    if(!$row || !file_exists($row['file_path'])) jsonError("File not found");
+
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="'.$row['file_name'].'"');
+    header('Content-Length: '.$row['file_size']);
+    ob_end_clean();
+    readfile($row['file_path']);
+    exit;
+}
+
+jsonError("Invalid action");
